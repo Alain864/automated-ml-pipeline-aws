@@ -1,0 +1,14 @@
+{
+  "Records": [
+    {
+      "s3": {
+        "bucket": {
+          "name": "YOUR_BUCKET"
+        },
+        "object": {
+          "key": "raw/fraud_sample.csv"
+        }
+      }
+    }
+  ]
+}

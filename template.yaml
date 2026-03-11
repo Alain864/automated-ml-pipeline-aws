@@ -1,0 +1,142 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Simple first-test fraud detection ML pipeline (S3 + Lambda + SageMaker).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: fraud-ml-test
+  DataBucketName:
+    Type: String
+    Description: Existing S3 bucket for raw/processed/model artifacts.
+  SageMakerEndpointName:
+    Type: String
+    Default: fraud-xgb-endpoint-test
+  ApprovalAUCThreshold:
+    Type: Number
+    Default: 0.6
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 300
+    MemorySize: 512
+    Environment:
+      Variables:
+        DATA_BUCKET: !Ref DataBucketName
+        PROJECT_NAME: !Ref ProjectName
+
+Resources:
+  SageMakerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sagemaker.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSageMakerFullAccess
+      Policies:
+        - PolicyName: S3DataAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub arn:aws:s3:::${DataBucketName}
+                  - !Sub arn:aws:s3:::${DataBucketName}/*
+
+  OrchestratorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/orchestrator/
+      Handler: app.lambda_handler
+      Environment:
+        Variables:
+          SAGEMAKER_EXECUTION_ROLE_ARN: !GetAtt SageMakerExecutionRole.Arn
+          TRAIN_INSTANCE_TYPE: ml.m5.large
+          TRAIN_INSTANCE_COUNT: 1
+          XGB_IMAGE_URI: !Sub 683313688378.dkr.ecr.${AWS::Region}.amazonaws.com/sagemaker-xgboost:1.7-1
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+                - s3:ListBucket
+              Resource:
+                - !Sub arn:aws:s3:::${DataBucketName}
+                - !Sub arn:aws:s3:::${DataBucketName}/*
+            - Effect: Allow
+              Action:
+                - sagemaker:CreateTrainingJob
+                - sagemaker:DescribeTrainingJob
+                - sagemaker:ListTags
+                - sagemaker:AddTags
+              Resource: '*'
+      Events:
+        RawDataUpload:
+          Type: S3
+          Properties:
+            Bucket: !Ref DataBucketName
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: raw/
+                  - Name: suffix
+                    Value: .csv
+
+  PostTrainingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/post_training/
+      Handler: app.lambda_handler
+      Environment:
+        Variables:
+          SAGEMAKER_EXECUTION_ROLE_ARN: !GetAtt SageMakerExecutionRole.Arn
+          ENDPOINT_NAME: !Ref SageMakerEndpointName
+          APPROVAL_AUC_THRESHOLD: !Ref ApprovalAUCThreshold
+          XGB_IMAGE_URI: !Sub 683313688378.dkr.ecr.${AWS::Region}.amazonaws.com/sagemaker-xgboost:1.7-1
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - sagemaker:DescribeTrainingJob
+                - sagemaker:CreateModel
+                - sagemaker:CreateEndpointConfig
+                - sagemaker:CreateEndpoint
+                - sagemaker:UpdateEndpoint
+                - sagemaker:DescribeEndpoint
+                - sagemaker:ListTags
+                - sagemaker:AddTags
+                - sagemaker:DeleteEndpointConfig
+              Resource: '*'
+      Events:
+        TrainingCompletedRule:
+          Type: CloudWatchEvent
+          Properties:
+            Pattern:
+              source:
+                - aws.sagemaker
+              detail-type:
+                - SageMaker Training Job State Change
+              detail:
+                TrainingJobStatus:
+                  - Completed
+
+Outputs:
+  OrchestratorFunctionArn:
+    Value: !GetAtt OrchestratorFunction.Arn
+  PostTrainingFunctionArn:
+    Value: !GetAtt PostTrainingFunction.Arn
